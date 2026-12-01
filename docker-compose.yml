@@ -33,7 +33,7 @@ services:
   # because of it (see idempotency guard in entrypoint.sh).
   # ------------------------------------------------------------------
   lcz-init:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: lcz-init
     depends_on:
       citydb:
@@ -93,7 +93,7 @@ services:
   # import has completed successfully.
   # ------------------------------------------------------------------
   lcz-run:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: lcz-run
     depends_on:
       lcz-import:
