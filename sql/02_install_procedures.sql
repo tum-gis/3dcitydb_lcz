@@ -205,6 +205,153 @@ BEGIN
 
 END $$;
 
+-- ================================================================
+-- Parameter-aware checkpoints (tables are created in 01_admin_setup.sql)
+-- ================================================================
+
+-- md5 of the sorted name=value pairs of the parameters that a phase reads,
+-- plus the content of the lookup tables that the phase reads.
+CREATE OR REPLACE FUNCTION lcz.phase_fingerprint(p_phase TEXT)
+RETURNS TEXT
+LANGUAGE sql STABLE AS $$
+    SELECT md5(
+        COALESCE((SELECT string_agg(pp.param_name || '=' || COALESCE(p.param_value, '<missing>'), ';' ORDER BY pp.param_name)
+                  FROM lcz.lcz_phase_params pp
+                  LEFT JOIN lcz.lcz_params p ON p.param_name = pp.param_name
+                  WHERE pp.phase_name = p_phase), '')
+        || CASE p_phase
+               WHEN 'phase2_isf' THEN '|landuse_impervious:' || COALESCE(
+                   (SELECT string_agg(r, ';' ORDER BY r)
+                    FROM (SELECT format('%L,%L,%L,%L', class_code, usage_code, bez_text, imperv_coeff) AS r
+                          FROM lcz.lcz_landuse_impervious) t), '')
+               WHEN 'phase5_svf' THEN '|ray_dictionary:' || COALESCE(
+                   (SELECT string_agg(format('%s,%s,%s', direction_id, dx, dy), ';' ORDER BY direction_id)
+                    FROM lcz.lcz_svf_ray_dictionary), '')
+               WHEN 'phase7_classification' THEN '|lcz_reference:' || COALESCE(
+                   (SELECT string_agg(format('%L,%L,%L,%L,%L,%L,%L,%L', lcz_class, lcz_name, svf_mid, ar_mid,
+                                             bsf_mid, isf_mid, psf_mid, h_mid), ';' ORDER BY lcz_class)
+                    FROM lcz.lcz_reference), '')
+               ELSE ''
+           END
+    );
+$$;
+
+-- TRUE if the phase finished with the current parameter values.
+CREATE OR REPLACE FUNCTION lcz.phase_is_current(p_phase TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM lcz.lcz_phase_state s
+        WHERE s.phase_name = p_phase
+          AND s.finished_at IS NOT NULL
+          AND s.param_fingerprint = lcz.phase_fingerprint(p_phase)
+    );
+$$;
+
+-- Empty the result tables of all phases after p_phase (and of p_phase itself
+-- if p_include_self) and clear their stored fingerprints.
+CREATE OR REPLACE PROCEDURE lcz.phase_reset(p_phase TEXT, p_include_self BOOLEAN)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_order INTEGER;
+    r RECORD;
+    v_rel TEXT;
+BEGIN
+    SELECT phase_order INTO v_order FROM lcz.lcz_phase_state WHERE phase_name = p_phase;
+    IF v_order IS NULL THEN
+        RAISE EXCEPTION 'Unknown phase "%" in lcz.lcz_phase_state.', p_phase;
+    END IF;
+
+    FOR r IN SELECT phase_name, result_tables FROM lcz.lcz_phase_state
+             WHERE phase_order > v_order OR (p_include_self AND phase_order = v_order)
+             ORDER BY phase_order
+    LOOP
+        FOREACH v_rel IN ARRAY r.result_tables LOOP
+            IF (SELECT relkind FROM pg_class WHERE oid = v_rel::regclass) = 'm' THEN
+                EXECUTE format('REFRESH MATERIALIZED VIEW %s WITH NO DATA', v_rel::regclass);
+            ELSE
+                EXECUTE format('TRUNCATE %s', v_rel::regclass);
+            END IF;
+        END LOOP;
+        UPDATE lcz.lcz_phase_state SET param_fingerprint = NULL, finished_at = NULL
+        WHERE phase_name = r.phase_name;
+    END LOOP;
+END $$;
+
+-- Call at the start of a phase that will compute. Always empties all later phases.
+-- Also empties this phase if its parameters changed; with unchanged parameters the
+-- phase keeps its partial results (used by the SVF strips to resume).
+CREATE OR REPLACE PROCEDURE lcz.phase_start(p_phase TEXT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_old TEXT;
+    v_new TEXT := lcz.phase_fingerprint(p_phase);
+BEGIN
+    SELECT param_fingerprint INTO v_old FROM lcz.lcz_phase_state WHERE phase_name = p_phase;
+    IF v_old IS DISTINCT FROM v_new THEN
+        IF v_old IS NOT NULL THEN
+            RAISE NOTICE '[Checkpoints] Parameters of % changed — recomputing this phase and all later phases.', p_phase;
+        END IF;
+        CALL lcz.phase_reset(p_phase, true);
+    ELSE
+        CALL lcz.phase_reset(p_phase, false);
+    END IF;
+    UPDATE lcz.lcz_phase_state SET param_fingerprint = v_new, started_at = clock_timestamp(), finished_at = NULL
+    WHERE phase_name = p_phase;
+END $$;
+
+-- Real start time and duration of a phase, for the log in lcz_run_steps.
+CREATE OR REPLACE FUNCTION lcz.phase_started(p_phase TEXT)
+RETURNS TIMESTAMP WITH TIME ZONE
+LANGUAGE sql AS $$
+    SELECT COALESCE((SELECT started_at FROM lcz.lcz_phase_state WHERE phase_name = p_phase), clock_timestamp());
+$$;
+
+CREATE OR REPLACE FUNCTION lcz.phase_seconds(p_phase TEXT)
+RETURNS NUMERIC
+LANGUAGE sql AS $$
+    SELECT round(EXTRACT(EPOCH FROM clock_timestamp() - lcz.phase_started(p_phase)), 1);
+$$;
+
+-- Call just before the final COMMIT of a phase.
+CREATE OR REPLACE PROCEDURE lcz.phase_done(p_phase TEXT)
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE lcz.lcz_phase_state SET finished_at = clock_timestamp()
+    WHERE phase_name = p_phase;
+END $$;
+
+-- Stops if buildings, trees or land-use objects changed since the first run.
+CREATE OR REPLACE PROCEDURE lcz.check_input_unchanged()
+LANGUAGE plpgsql AS $$
+DECLARE
+    r RECORD;
+    v_old RECORD;
+    v_changes TEXT := '';
+BEGIN
+    FOR r IN SELECT oc.classname AS object_type, COUNT(f.id) AS object_count, MAX(f.id) AS max_feature_id
+             FROM objectclass oc
+             LEFT JOIN feature f ON f.objectclass_id = oc.id AND f.termination_date IS NULL
+             WHERE oc.classname IN ('Building', 'SolitaryVegetationObject', 'LandUse')
+             GROUP BY oc.classname
+    LOOP
+        SELECT object_count, max_feature_id INTO v_old
+        FROM lcz.lcz_input_state WHERE object_type = r.object_type;
+        IF NOT FOUND THEN
+            INSERT INTO lcz.lcz_input_state (object_type, object_count, max_feature_id)
+            VALUES (r.object_type, r.object_count, r.max_feature_id);
+        ELSIF v_old.object_count <> r.object_count OR v_old.max_feature_id IS DISTINCT FROM r.max_feature_id THEN
+            v_changes := v_changes || format('%s: %s -> %s objects (highest id %s -> %s). ',
+                         r.object_type, v_old.object_count, r.object_count, v_old.max_feature_id, r.max_feature_id);
+        END IF;
+    END LOOP;
+
+    IF v_changes <> '' THEN
+        RAISE EXCEPTION '[Input check] Input data changed since the stored LCZ results were computed: %', v_changes
+            USING HINT = 'The stored results do not match the data any more. Run CALL lcz.run_all(true); to empty all results and recompute from scratch.';
+    END IF;
+END $$;
+
 
 -- Phase 0: Grid & Study Area
 CREATE OR REPLACE PROCEDURE lcz.phase0_grid()
@@ -224,7 +371,7 @@ BEGIN
     VALUES (now(), NULL, (SELECT jsonb_object_agg(param_name, param_value) FROM lcz.lcz_params), 'running')
     RETURNING run_id INTO v_run_id;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_grid;
-    IF already_done > 0 THEN
+    IF already_done > 0 AND lcz.phase_is_current('phase0_grid') THEN
         RAISE NOTICE '[Phase 0] Grid already exists — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES (v_run_id, 'Phase 0 — Study Area & Shared Grids', now(), now(), 0, 'skipped', already_done);
@@ -232,6 +379,7 @@ BEGIN
         COMMIT; RETURN;
     END IF;
     RAISE NOTICE '[Phase 0] Building study area and grid...';
+    CALL lcz.phase_start('phase0_grid');
     INSERT INTO lcz.lcz_study_area_hull (geom)
 SELECT ST_Union(geom) AS geom FROM (
     -- building footprints
@@ -255,9 +403,10 @@ SELECT (floor(ST_XMin(geom) / v_grid_res) * v_grid_res)::int,
     EXECUTE format('INSERT INTO lcz.lcz_grid (gx, gy) SELECT x, y FROM generate_series(%s,%s,%s) AS x, generate_series(%s,%s,%s) AS y WHERE ST_Within(ST_SetSRID(ST_MakePoint(x,y), %s), (SELECT geom FROM lcz.lcz_inner_boundary))',
         v_xmin, v_xmax, v_grid_res, v_ymin, v_ymax, v_grid_res, v_srid);
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES (v_run_id, 'Phase 0 — Study Area & Shared Grids', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_grid));
+    VALUES (v_run_id, 'Phase 0 — Study Area & Shared Grids', lcz.phase_started('phase0_grid'), clock_timestamp(), lcz.phase_seconds('phase0_grid'), 'complete', (SELECT count(*) FROM lcz.lcz_grid));
     UPDATE lcz.lcz_run_metadata SET study_area_geometry = (SELECT geom FROM lcz.lcz_inner_boundary LIMIT 1) WHERE run_id = v_run_id;
     RAISE NOTICE '[Phase 0] Grid: DONE ✓';
+    CALL lcz.phase_done('phase0_grid');
     COMMIT;
 END $$;
 
@@ -274,21 +423,23 @@ BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_grid;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_bsf_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase1_bsf') THEN
         RAISE NOTICE '[Phase 1] BSF already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 1 — BSF', now(), now(), 0, 'skipped', expected_rows);
         COMMIT; RETURN;
     END IF;
     RAISE NOTICE '[Phase 1] BSF — running...';
+    CALL lcz.phase_start('phase1_bsf');
     TRUNCATE lcz.lcz_bsf_buildings, lcz.lcz_bsf_fractions, lcz.lcz_bsf_map;
     INSERT INTO lcz.lcz_bsf_buildings (id, geom) SELECT f.id, ST_Force2D(g.geometry) FROM feature f JOIN geometry_data g ON f.id=g.feature_id WHERE f.objectclass_id=710 AND ST_Intersects(ST_Force2D(g.geometry),(SELECT geom FROM lcz.lcz_inner_boundary));
     INSERT INTO lcz.lcz_bsf_fractions (gx, gy, bsf_value) WITH cell_envelopes AS (SELECT gx,gy,ST_SetSRID(ST_MakeEnvelope(gx,gy,gx+v_grid_res,gy+v_grid_res), v_srid) AS geom FROM lcz.lcz_grid) SELECT c.gx,c.gy,ST_Area(ST_Union(ST_Intersection(c.geom,b.geom)))/(v_grid_res*v_grid_res)::numeric FROM cell_envelopes c JOIN lcz.lcz_bsf_buildings b ON ST_Intersects(c.geom,b.geom) GROUP BY c.gx,c.gy;
     INSERT INTO lcz.lcz_bsf_map (gx, gy, geom, bsf_value) SELECT g.gx, g.gy, ST_SetSRID(ST_MakePoint(g.gx,g.gy), v_srid), COALESCE(b.bsf_value,0)::numeric(4,3) FROM lcz.lcz_grid g LEFT JOIN lcz.lcz_bsf_fractions b ON g.gx=b.gx AND g.gy=b.gy;
     REFRESH MATERIALIZED VIEW lcz.lcz_bsf_mat_view;
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 1 — BSF', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_bsf_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 1 — BSF', lcz.phase_started('phase1_bsf'), clock_timestamp(), lcz.phase_seconds('phase1_bsf'), 'complete', (SELECT count(*) FROM lcz.lcz_bsf_map));
     RAISE NOTICE '[Phase 1] BSF: DONE ✓';
+    CALL lcz.phase_done('phase1_bsf');
     COMMIT;
 END $$;
 
@@ -310,7 +461,7 @@ BEGIN
 
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_grid;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_isf_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase2_isf') THEN
         RAISE NOTICE '[Phase 2] ISF already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 2 — ISF', now(), now(), 0, 'skipped', expected_rows);
@@ -318,6 +469,7 @@ BEGIN
     END IF;
 
     RAISE NOTICE '[Phase 2] ISF — running...';
+    CALL lcz.phase_start('phase2_isf');
 
     -- Buildings
     TRUNCATE TABLE lcz.lcz_isf_buildings;
@@ -424,8 +576,9 @@ BEGIN
     REFRESH MATERIALIZED VIEW lcz.lcz_isf_mat_view;
 
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 2 — ISF', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_isf_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 2 — ISF', lcz.phase_started('phase2_isf'), clock_timestamp(), lcz.phase_seconds('phase2_isf'), 'complete', (SELECT count(*) FROM lcz.lcz_isf_map));
     RAISE NOTICE '[Phase 2] ISF: DONE ✓';
+    CALL lcz.phase_done('phase2_isf');
     COMMIT;
 END $$;
 
@@ -438,19 +591,21 @@ BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_grid;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_psf_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase3_psf') THEN
         RAISE NOTICE '[Phase 3] PSF already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 3 — PSF', now(), now(), 0, 'skipped', expected_rows);
         COMMIT; RETURN;
     END IF;
     RAISE NOTICE '[Phase 3] PSF — running...';
+    CALL lcz.phase_start('phase3_psf');
     TRUNCATE lcz.lcz_psf_map;
     INSERT INTO lcz.lcz_psf_map (gx, gy, geom, psf_value) SELECT g.gx, g.gy, ST_SetSRID(ST_MakePoint(g.gx,g.gy), v_srid), GREATEST(1.0-COALESCE(b.bsf_value,0)-COALESCE(i.isf_value,0),0.0)::numeric(4,3) FROM lcz.lcz_grid g LEFT JOIN lcz.lcz_bsf_map b ON g.gx=b.gx AND g.gy=b.gy LEFT JOIN lcz.lcz_isf_map i ON g.gx=i.gx AND g.gy=i.gy;
     REFRESH MATERIALIZED VIEW lcz.lcz_psf_mat_view;
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 3 — PSF', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_psf_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 3 — PSF', lcz.phase_started('phase3_psf'), clock_timestamp(), lcz.phase_seconds('phase3_psf'), 'complete', (SELECT count(*) FROM lcz.lcz_psf_map));
     RAISE NOTICE '[Phase 3] PSF: DONE ✓';
+    CALL lcz.phase_done('phase3_psf');
     COMMIT;
 END $$;
 
@@ -464,13 +619,14 @@ BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_grid;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_height_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase4_height') THEN
         RAISE NOTICE '[Phase 4] Height already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 4 — Height', now(), now(), 0, 'skipped', expected_rows);
         COMMIT; RETURN;
     END IF;
     RAISE NOTICE '[Phase 4] Height — running...';
+    CALL lcz.phase_start('phase4_height');
     TRUNCATE lcz.lcz_height_buildings, lcz.lcz_height_fractions, lcz.lcz_height_map;
     INSERT INTO lcz.lcz_height_buildings (building_id, geom, building_height)
     WITH ground AS (SELECT SUBSTRING(f.objectid FROM 'DEBY_LOD2_(\d+)_') AS building_id, ST_Force2D(g.geometry) AS footprint_2d FROM feature f JOIN geometry_data g ON f.id=g.feature_id WHERE f.objectclass_id=710 AND ST_Intersects(ST_Force2D(g.geometry),(SELECT geom FROM lcz.lcz_inner_boundary))),
@@ -480,8 +636,9 @@ BEGIN
     INSERT INTO lcz.lcz_height_map (gx, gy, geom, height_value) SELECT g.gx, g.gy, ST_SetSRID(ST_MakePoint(g.gx,g.gy), v_srid), h.height_value FROM lcz.lcz_grid g LEFT JOIN lcz.lcz_height_fractions h ON g.gx=h.gx AND g.gy=h.gy;
     REFRESH MATERIALIZED VIEW lcz.lcz_height_mat_view;
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 4 — Height', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_height_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 4 — Height', lcz.phase_started('phase4_height'), clock_timestamp(), lcz.phase_seconds('phase4_height'), 'complete', (SELECT count(*) FROM lcz.lcz_height_map));
     RAISE NOTICE '[Phase 4] Height: DONE ✓';
+    CALL lcz.phase_done('phase4_height');
     COMMIT;
 END $$;
 
@@ -787,6 +944,10 @@ BEGIN
     SELECT param_value::integer INTO v_class_grid_res FROM lcz.lcz_params WHERE param_name = 'class_grid_resolution';
     SELECT param_value::numeric INTO v_ar_cell_area FROM lcz.lcz_params WHERE param_name = 'ar_cell_area';
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
+    -- changed parameters: empty this phase (including the 100 m grid) before it is rebuilt below
+    IF NOT lcz.phase_is_current('phase6_ar') THEN
+        CALL lcz.phase_start('phase6_ar');
+    END IF;
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_ar_grid_100m;
     IF expected_rows = 0 THEN
         SELECT (floor(ST_XMin(geom)/v_class_grid_res)*v_class_grid_res)::int,(ceil(ST_XMax(geom)/v_class_grid_res)*v_class_grid_res)::int,(floor(ST_YMin(geom)/v_class_grid_res)*v_class_grid_res)::int,(ceil(ST_YMax(geom)/v_class_grid_res)*v_class_grid_res)::int INTO v_xmin,v_xmax,v_ymin,v_ymax FROM lcz.lcz_inner_boundary;
@@ -798,13 +959,14 @@ BEGIN
         SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_ar_grid_100m;
     END IF;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_ar_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase6_ar') THEN
         RAISE NOTICE '[Phase 6] AR already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 6 — Aspect Ratio', now(), now(), 0, 'skipped', expected_rows);
         COMMIT; RETURN;
     END IF;
     RAISE NOTICE '[Phase 6] AR — running...';
+    CALL lcz.phase_start('phase6_ar');
     TRUNCATE lcz.lcz_ar_facade, lcz.lcz_ar_bsf_100m, lcz.lcz_ar_height_100m, lcz.lcz_ar_map;
     INSERT INTO lcz.lcz_ar_facade (gx, gy, total_facade_area, wall_count)
     WITH wall_areas AS (
@@ -827,8 +989,9 @@ BEGIN
     INSERT INTO lcz.lcz_ar_map (gx, gy, geom, mean_height, total_facade_area, wall_count, mean_bsf, ar_value) SELECT g.gx, g.gy, ST_SetSRID(ST_MakePoint(g.gx+v_class_grid_res/2,g.gy+v_class_grid_res/2), v_srid), h.mean_height, COALESCE(f.total_facade_area,0), COALESCE(f.wall_count,0), b.mean_bsf, CASE WHEN b.mean_bsf<=0 OR b.mean_bsf>=0.95 THEN NULL ELSE LEAST(0.5*COALESCE(f.total_facade_area,0)/v_ar_cell_area/NULLIF(1.0-b.mean_bsf,0),10.0)::numeric(8,3) END FROM lcz.lcz_ar_grid_100m g LEFT JOIN lcz.lcz_ar_height_100m h ON g.gx=h.gx AND g.gy=h.gy LEFT JOIN lcz.lcz_ar_facade f ON g.gx=f.gx AND g.gy=f.gy LEFT JOIN lcz.lcz_ar_bsf_100m b ON g.gx=b.gx AND g.gy=b.gy;
     REFRESH MATERIALIZED VIEW lcz.lcz_ar_mat_view;
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 6 — Aspect Ratio', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_ar_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 6 — Aspect Ratio', lcz.phase_started('phase6_ar'), clock_timestamp(), lcz.phase_seconds('phase6_ar'), 'complete', (SELECT count(*) FROM lcz.lcz_ar_map));
     RAISE NOTICE '[Phase 6] AR: DONE ✓';
+    CALL lcz.phase_done('phase6_ar');
     COMMIT;
 END $$;
 
@@ -844,7 +1007,7 @@ BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT COUNT(*) INTO expected_rows FROM lcz.lcz_ar_grid_100m;
     SELECT COUNT(*) INTO already_done FROM lcz.lcz_map;
-    IF already_done = expected_rows THEN
+    IF already_done = expected_rows AND lcz.phase_is_current('phase7_classification') THEN
         RAISE NOTICE '[Phase 7] Classification already complete — skipping.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 7 — Aggregation & Classification', now(), now(), 0, 'skipped', expected_rows);
@@ -852,6 +1015,7 @@ BEGIN
     END IF;
 
     RAISE NOTICE '[Phase 7] Classification — running...';
+    CALL lcz.phase_start('phase7_classification');
 
     TRUNCATE lcz.lcz_aggregate_svf_100m, lcz.lcz_aggregate_isf_100m, lcz.lcz_trc_trees, lcz.lcz_trc_elements,
              lcz.lcz_100m_params, lcz.lcz_map, lcz.lcz_map_polygons;
@@ -882,8 +1046,9 @@ BEGIN
     EXECUTE format('INSERT INTO lcz.lcz_map_polygons (gx, gy, lcz_class, lcz_name, distance_sq, svf, bsf, isf, psf, height, ar, geom) SELECT gx, gy, lcz_class, lcz_name, distance_sq, svf, bsf, isf, psf, height, ar, ST_SetSRID(ST_MakeEnvelope(gx,gy,gx+%s,gy+%s), %s) FROM lcz.lcz_map',
         v_class_grid_res, v_class_grid_res, v_srid);
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 7 — Aggregation & Classification', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 7 — Aggregation & Classification', lcz.phase_started('phase7_classification'), clock_timestamp(), lcz.phase_seconds('phase7_classification'), 'complete', (SELECT count(*) FROM lcz.lcz_map));
     RAISE NOTICE '[Phase 7] Classification: DONE ✓';
+    CALL lcz.phase_done('phase7_classification');
     COMMIT;
 END $$;
 
@@ -897,7 +1062,16 @@ BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT param_value::integer INTO v_class_grid_res FROM lcz.lcz_params WHERE param_name = 'class_grid_resolution';
 
+    IF lcz.phase_is_current('phase10_dissolve') AND EXISTS (SELECT 1 FROM lcz.lcz_map_dissolved) THEN
+        RAISE NOTICE '[Phase 10] Dissolve already complete — skipping.';
+        INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
+        VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 10 — Dissolve', now(), now(), 0, 'skipped',
+                (SELECT count(*) FROM lcz.lcz_map_dissolved));
+        COMMIT; RETURN;
+    END IF;
+
     RAISE NOTICE '[Phase 10] Rebuilding polygons from corrected map and dissolving...';
+    CALL lcz.phase_start('phase10_dissolve');
 
     -- 1. Rebuild the polygon table from the lcz_map
     TRUNCATE lcz.lcz_map_polygons;
@@ -920,10 +1094,11 @@ BEGIN
 
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
     VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata),
-            'Phase 10 — Dissolve', now(), now(), 0, 'complete',
+            'Phase 10 — Dissolve', lcz.phase_started('phase10_dissolve'), clock_timestamp(), lcz.phase_seconds('phase10_dissolve'), 'complete',
             (SELECT count(*) FROM lcz.lcz_map_dissolved));
 
     RAISE NOTICE '[Phase 10] Dissolve: DONE ✓';
+    CALL lcz.phase_done('phase10_dissolve');
     COMMIT;
 END $$;
 
@@ -932,19 +1107,33 @@ CREATE OR REPLACE PROCEDURE lcz.phase8_forest_correction()
 LANGUAGE plpgsql AS $$
 DECLARE
     v_forest_threshold NUMERIC;
+    v_forest_psf_min   NUMERIC;
     v_class_grid_res   INTEGER;
 BEGIN
     SELECT param_value::numeric INTO v_forest_threshold
     FROM lcz.lcz_params WHERE param_name = 'forest_cover_threshold';
 
+    SELECT param_value::numeric INTO v_forest_psf_min
+    FROM lcz.lcz_params WHERE param_name = 'forest_psf_min';
+
     SELECT param_value::integer INTO v_class_grid_res
     FROM lcz.lcz_params WHERE param_name = 'class_grid_resolution';
+
+    IF lcz.phase_is_current('phase8_forest_correction') THEN
+        RAISE NOTICE '[Phase 8] Forest cover correction already applied — skipping.';
+        INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
+        VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata),
+                'Phase 8 — Forest Cover Correction', now(), now(), 0, 'skipped', 0);
+        COMMIT; RETURN;
+    END IF;
+    CALL lcz.phase_start('phase8_forest_correction');
 
     IF NOT EXISTS (SELECT 1 FROM lcz.lcz_svf_tree_obstacles) THEN
         RAISE NOTICE '[Phase 8] No tree obstacles — forest correction skipped.';
         INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
         VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata),
                 'Phase 8 — Forest Cover Correction', now(), now(), 0, 'skipped', 0);
+        CALL lcz.phase_done('phase8_forest_correction');
         COMMIT;
         RETURN;
     END IF;
@@ -971,13 +1160,14 @@ BEGIN
     FROM tree_cover tc
     WHERE m.gx = tc.gx AND m.gy = tc.gy
       AND m.bsf = 0
-      AND m.psf > 0.80
+      AND m.psf > v_forest_psf_min
       AND tc.tree_frac > v_forest_threshold;
 
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
     VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata),
-            'Phase 8 — Forest Cover Correction', now(), now(), 0, 'complete',
+            'Phase 8 — Forest Cover Correction', lcz.phase_started('phase8_forest_correction'), clock_timestamp(), lcz.phase_seconds('phase8_forest_correction'), 'complete',
             (SELECT count(*) FROM lcz.lcz_map WHERE lcz_class = 11));
+    CALL lcz.phase_done('phase8_forest_correction');
     COMMIT;
 END $$;
 
@@ -988,28 +1178,37 @@ DECLARE
     v_srid INTEGER;
     v_grid_res INTEGER;
     v_class_grid_res INTEGER;
+    v_t0 TIMESTAMP WITH TIME ZONE := clock_timestamp();
+    v_ind_psf_min NUMERIC;
+    v_ind_bsf_max NUMERIC;
+    v_ind_split NUMERIC;
+    v_ind_fp_max NUMERIC;
 BEGIN
     SELECT param_value::integer INTO v_srid FROM lcz.lcz_params WHERE param_name = 'srid';
     SELECT param_value::integer INTO v_grid_res FROM lcz.lcz_params WHERE param_name = 'grid_resolution';
     SELECT param_value::integer INTO v_class_grid_res FROM lcz.lcz_params WHERE param_name = 'class_grid_resolution';
+    SELECT param_value::numeric INTO v_ind_psf_min FROM lcz.lcz_params WHERE param_name = 'industry_psf_min';
+    SELECT param_value::numeric INTO v_ind_bsf_max FROM lcz.lcz_params WHERE param_name = 'industry_bsf_max';
+    SELECT param_value::numeric INTO v_ind_split   FROM lcz.lcz_params WHERE param_name = 'industry_split_bsf';
+    SELECT param_value::numeric INTO v_ind_fp_max  FROM lcz.lcz_params WHERE param_name = 'industry_footprint_max';
 
     
     -- 1. PSF gate: Heavy Industry with too much pervious surface → reclassify
     
     UPDATE lcz.lcz_map m
     SET lcz_class = CASE
-            WHEN p.bsf < 0.20 THEN 9
+            WHEN p.bsf < v_ind_split THEN 9
             ELSE 6
         END,
         lcz_name = CASE
-            WHEN p.bsf < 0.20 THEN 'Sparsely built'
+            WHEN p.bsf < v_ind_split THEN 'Sparsely built'
             ELSE 'Open low-rise'
         END
     FROM lcz.lcz_100m_params p
     WHERE m.gx = p.gx AND m.gy = p.gy
       AND m.lcz_class = 10
-      AND p.psf > 0.50
-      AND p.bsf < 0.30;
+      AND p.psf > v_ind_psf_min
+      AND p.bsf < v_ind_bsf_max;
 
     
     -- 2. Building footprint filter: remaining Heavy Industry with only small buildings
@@ -1026,31 +1225,34 @@ BEGIN
     )
     UPDATE lcz.lcz_map m
     SET lcz_class = CASE
-            WHEN p.bsf < 0.20 THEN 9
+            WHEN p.bsf < v_ind_split THEN 9
             ELSE 6
         END,
         lcz_name = CASE
-            WHEN p.bsf < 0.20 THEN 'Sparsely built'
+            WHEN p.bsf < v_ind_split THEN 'Sparsely built'
             ELSE 'Open low-rise'
         END
     FROM cell_footprint cf
     JOIN lcz.lcz_100m_params p ON cf.gx = p.gx AND cf.gy = p.gy
     WHERE m.gx = p.gx AND m.gy = p.gy
       AND m.lcz_class = 10
-      AND cf.avg_footprint < 200
+      AND cf.avg_footprint < v_ind_fp_max
       AND cf.building_count > 0
-      AND p.bsf < 0.30;
+      AND p.bsf < v_ind_bsf_max;
 
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
     VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata),
-            'Phase 9 — Residential Correction', now(), now(), 0, 'complete',
+            'Phase 9 — Residential Correction', v_t0, clock_timestamp(), round(EXTRACT(EPOCH FROM clock_timestamp() - v_t0), 1), 'complete',
             (SELECT count(*) FROM lcz.lcz_map WHERE lcz_class IN (6,9)));
     COMMIT;
 END $$;
 
 
 -- Master procedure
-CREATE OR REPLACE PROCEDURE lcz.run_all()
+-- CALL lcz.run_all();      re-uses every phase whose parameters did not change
+-- CALL lcz.run_all(true);  empties all results and recomputes from scratch
+DROP PROCEDURE IF EXISTS lcz.run_all();   -- old version without parameter; keeping it would make CALL lcz.run_all() ambiguous
+CREATE OR REPLACE PROCEDURE lcz.run_all(force BOOLEAN DEFAULT false)
 LANGUAGE plpgsql AS $$
 DECLARE
     x_min INTEGER; x_max INTEGER; x_start INTEGER;
@@ -1086,6 +1288,16 @@ BEGIN
     CALL lcz.check_input_data();
     COMMIT;
 
+    -- Parameter-aware checkpoints: optional full reset, then input-data change check
+    IF force THEN
+        RAISE NOTICE '[Checkpoints] force = true — emptying all results and starting from scratch.';
+        CALL lcz.phase_reset('phase0_grid', true);
+        DELETE FROM lcz.lcz_input_state;
+        COMMIT;
+    END IF;
+    CALL lcz.check_input_unchanged();
+    COMMIT;
+
     CALL lcz.phase0_grid();  COMMIT;
     CALL lcz.phase1_bsf();   COMMIT;
     CALL lcz.phase2_isf();   COMMIT;
@@ -1094,6 +1306,16 @@ BEGIN
 
 
     -- SVF: build building/tree obstacles once, then strips individually
+    <<phase5>>
+    BEGIN
+    IF lcz.phase_is_current('phase5_svf') AND EXISTS (SELECT 1 FROM lcz.lcz_svf_map) THEN
+        RAISE NOTICE '[Phase 5] SVF already complete — skipping.';
+        INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
+        VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 5 — SVF', now(), now(), 0, 'skipped', (SELECT count(*) FROM lcz.lcz_svf_map));
+        COMMIT;
+        EXIT phase5;
+    END IF;
+    CALL lcz.phase_start('phase5_svf'); COMMIT;
     CALL lcz.phase5_build_obstacles();
     SELECT floor(ST_XMin(geom))::INTEGER, ceil(ST_XMax(geom))::INTEGER INTO x_min,x_max FROM lcz.lcz_inner_boundary;
     total_strips := (x_max - x_min) / 40;
@@ -1140,8 +1362,10 @@ BEGIN
 
     REFRESH MATERIALIZED VIEW lcz.lcz_svf_mat_view;
     INSERT INTO lcz.lcz_run_steps (run_id, step_name, start_time, end_time, duration_seconds, status, rows_affected)
-    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 5 — SVF', now(), now(), 0, 'complete', (SELECT count(*) FROM lcz.lcz_svf_map));
+    VALUES ((SELECT MAX(run_id) FROM lcz.lcz_run_metadata), 'Phase 5 — SVF', lcz.phase_started('phase5_svf'), clock_timestamp(), lcz.phase_seconds('phase5_svf'), 'complete', (SELECT count(*) FROM lcz.lcz_svf_map));
     RAISE NOTICE '[Phase 5] SVF: DONE ✓';
+    CALL lcz.phase_done('phase5_svf'); COMMIT;
+    END phase5;
 
     -- Continue with remaining phases
     CALL lcz.phase6_ar();    COMMIT;
