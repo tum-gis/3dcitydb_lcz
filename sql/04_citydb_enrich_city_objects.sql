@@ -128,7 +128,7 @@ BEGIN
     END IF;
 
     IF (SELECT COUNT(*) FROM lcz.lcz_map_dissolved) = 0 THEN
-        RAISE EXCEPTION 'lcz.lcz_map_dissolved is empty — run the pipeline (phase11_dissolve) first.';
+        RAISE EXCEPTION 'lcz.lcz_map_dissolved is empty — run the pipeline (phase10_dissolve) first.';
     END IF;
 
     SELECT id INTO v_oc_group FROM objectclass WHERE classname = 'CityObjectGroup';
