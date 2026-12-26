@@ -67,6 +67,12 @@ INSERT INTO lcz.lcz_params (param_name, param_value) VALUES
     ('ar_norm_min',              '0.1'),
     ('ar_norm_max',              '5.0'),
     ('forest_cover_threshold',   '0.80'),
+    ('forest_psf_min',           '0.80'),
+    ('industry_psf_min',         '0.50'),
+    ('industry_bsf_max',         '0.30'),
+    ('industry_split_bsf',       '0.20'),
+    ('industry_footprint_max',   '200'),
+    ('water_min_area',           '3000'),
     ('terrain_grid_spacing',     '20'),
     ('include_terrain_in_svf',   'false');
 
@@ -87,10 +93,18 @@ BEGIN
     EXECUTE format('SELECT srid FROM %I.database_srs WHERE srid != 0 LIMIT 1', citydb_schema)
     INTO detected_srid;
 
+    IF detected_srid IS NULL THEN
+        RAISE EXCEPTION 'No SRID found in database_srs of schema %. Import the CityGML data first.', citydb_schema;
+    END IF;
+
     -- validate that the SRID is a projected CRS (e.g., UTM)
     SELECT (srtext LIKE '%PROJCS%') INTO is_projected
     FROM spatial_ref_sys
     WHERE srid = detected_srid;
+
+    IF is_projected IS NULL THEN
+        RAISE EXCEPTION 'SRID % was not found in spatial_ref_sys.', detected_srid;
+    END IF;
 
     IF NOT is_projected THEN
         RAISE EXCEPTION 'LCZ requires a projected coordinate system. Detected SRID % is geographic.', detected_srid;
@@ -705,6 +719,81 @@ INSERT INTO lcz.lcz_landuse_impervious (class_code, usage_code, bez_text, imperv
 ('1000', '1060', 'Deponie (untertägig)', 0.20),   -- engineered landfill
 ('1000', '1060', 'Halde', 0.02);                  -- natural rock/gravel spoil heap
 
+-- Parameter-aware checkpoints
+-- lcz_phase_state : one row per phase; stores the fingerprint (md5 of the sorted
+--                   name=value pairs of the parameters the phase reads) and the
+--                   finish time. result_tables are emptied when the phase is reset.
+-- lcz_phase_params: which parameters each phase reads (taken from the procedure code).
+-- lcz_input_state : object counts recorded at the first run, used to detect new input data.
+-- Phase 9 has no row: it has no checkpoint and runs on every call of lcz.run_all(). Its industry_* parameters are listed under phase 7.
+
+DROP TABLE IF EXISTS lcz.lcz_phase_params CASCADE;
+DROP TABLE IF EXISTS lcz.lcz_phase_state CASCADE;
+DROP TABLE IF EXISTS lcz.lcz_input_state CASCADE;
+
+CREATE TABLE lcz.lcz_phase_state (
+    phase_name        TEXT PRIMARY KEY,
+    phase_order       INTEGER NOT NULL UNIQUE,
+    result_tables     TEXT[] NOT NULL DEFAULT '{}',
+    param_fingerprint TEXT,
+    started_at        TIMESTAMP WITH TIME ZONE,
+    finished_at       TIMESTAMP WITH TIME ZONE
+);
+
+INSERT INTO lcz.lcz_phase_state (phase_name, phase_order, result_tables) VALUES
+('phase0_grid',              0, '{lcz.lcz_study_area_hull,lcz.lcz_inner_boundary,lcz.lcz_grid}'),
+('phase1_bsf',               1, '{lcz.lcz_bsf_buildings,lcz.lcz_bsf_fractions,lcz.lcz_bsf_map,lcz.lcz_bsf_mat_view}'),
+('phase2_isf',               2, '{lcz.lcz_isf_buildings,lcz.lcz_isf_tree_pits,lcz.lcz_isf_landuse,lcz.lcz_isf_building_fractions,lcz.lcz_isf_landuse_fractions,lcz.lcz_isf_map,lcz.lcz_isf_mat_view}'),
+('phase3_psf',               3, '{lcz.lcz_psf_map,lcz.lcz_psf_mat_view}'),
+('phase4_height',            4, '{lcz.lcz_height_buildings,lcz.lcz_height_fractions,lcz.lcz_height_map,lcz.lcz_height_mat_view}'),
+('phase5_svf',               5, '{lcz.lcz_svf_buildings,lcz.lcz_svf_roof_obstacles,lcz.lcz_svf_tree_obstacles,lcz.lcz_svf_all_obstacles,lcz.lcz_svf_ray_results,lcz.lcz_terrain_grid,lcz.lcz_svf_terrain_results,lcz.lcz_svf_map,lcz.lcz_svf_mat_view}'),
+('phase6_ar',                6, '{lcz.lcz_ar_grid_100m,lcz.lcz_ar_facade,lcz.lcz_ar_bsf_100m,lcz.lcz_ar_height_100m,lcz.lcz_ar_map,lcz.lcz_ar_mat_view}'),
+('phase7_classification',    7, '{lcz.lcz_aggregate_svf_100m,lcz.lcz_aggregate_isf_100m,lcz.lcz_trc_trees,lcz.lcz_trc_elements,lcz.lcz_100m_params,lcz.lcz_map,lcz.lcz_map_polygons}'),
+('phase8_forest_correction', 8, '{}'),   -- updates lcz.lcz_map in place; phase 7 rebuilds it
+('phase10_dissolve',        10, '{lcz.lcz_map_polygons,lcz.lcz_map_dissolved}');
+
+CREATE TABLE lcz.lcz_phase_params (
+    phase_name TEXT REFERENCES lcz.lcz_phase_state(phase_name) ON DELETE CASCADE,
+    param_name TEXT,
+    PRIMARY KEY (phase_name, param_name)
+);
+
+INSERT INTO lcz.lcz_phase_params (phase_name, param_name) VALUES
+('phase0_grid', 'boundary_buffer'), ('phase0_grid', 'grid_resolution'), ('phase0_grid', 'srid'),
+('phase1_bsf', 'grid_resolution'), ('phase1_bsf', 'srid'),
+('phase2_isf', 'grid_resolution'), ('phase2_isf', 'landuse_default_imperv'), ('phase2_isf', 'srid'),
+('phase2_isf', 'tree_pit_radius'),
+('phase3_psf', 'srid'),
+('phase4_height', 'grid_resolution'), ('phase4_height', 'srid'),
+('phase5_svf', 'include_terrain_in_svf'), ('phase5_svf', 'include_trees_in_svf'), ('phase5_svf', 'srid'),
+('phase5_svf', 'svf_directions'), ('phase5_svf', 'svf_edge_buffer'), ('phase5_svf', 'svf_observer_height'),
+('phase5_svf', 'svf_radius'), ('phase5_svf', 'svf_ray_step'), ('phase5_svf', 'terrain_grid_spacing'),
+('phase5_svf', 'tree_crown_ratio'),
+('phase6_ar', 'ar_cell_area'), ('phase6_ar', 'class_grid_resolution'), ('phase6_ar', 'srid'),
+('phase7_classification', 'ar_cell_area'), ('phase7_classification', 'class_grid_resolution'),
+('phase7_classification', 'srid'), ('phase7_classification', 'tree_crown_ratio'),
+('phase7_classification', 'svf_weight'), ('phase7_classification', 'bsf_weight'),
+('phase7_classification', 'isf_weight'), ('phase7_classification', 'psf_weight'),
+('phase7_classification', 'height_weight'), ('phase7_classification', 'ar_weight'),
+('phase7_classification', 'svf_norm_min'), ('phase7_classification', 'svf_norm_max'),
+('phase7_classification', 'bsf_norm_min'), ('phase7_classification', 'bsf_norm_max'),
+('phase7_classification', 'isf_norm_min'), ('phase7_classification', 'isf_norm_max'),
+('phase7_classification', 'psf_norm_min'), ('phase7_classification', 'psf_norm_max'),
+('phase7_classification', 'height_norm_min'), ('phase7_classification', 'height_norm_max'),
+('phase7_classification', 'ar_norm_min'), ('phase7_classification', 'ar_norm_max'),
+-- phase 8 changes lcz.lcz_map in place, so its threshold must also re-run phase 7
+('phase7_classification', 'forest_cover_threshold'), ('phase7_classification', 'forest_psf_min'), ('phase7_classification', 'water_min_area'), ('phase7_classification', 'industry_psf_min'), ('phase7_classification', 'industry_bsf_max'), ('phase7_classification', 'industry_split_bsf'), ('phase7_classification', 'industry_footprint_max'),
+
+('phase8_forest_correction', 'class_grid_resolution'), ('phase8_forest_correction', 'forest_cover_threshold'), ('phase8_forest_correction', 'forest_psf_min'),
+('phase10_dissolve', 'class_grid_resolution'), ('phase10_dissolve', 'srid');
+
+CREATE TABLE lcz.lcz_input_state (
+    object_type    TEXT PRIMARY KEY,
+    object_count   BIGINT NOT NULL,
+    max_feature_id BIGINT,
+    recorded_at    TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
 COMMIT;
 
 
@@ -761,7 +850,7 @@ BEGIN
                     ST_SetSRID(ST_MakeEnvelope(floor(gx/%s)*%s, floor(gy/%s)*%s,
                                                 floor(gx/%s)*%s + %s, floor(gy/%s)*%s + %s), %s),
                     ST_Force2D(gd.geometry)
-                ))) > 3000
+                ))) > (SELECT param_value::numeric FROM lcz.lcz_params WHERE param_name=''water_min_area'')
         ),
 
         norm_cells AS (
@@ -831,13 +920,11 @@ END AS n_ar,
             CASE
             WHEN w.gx IS NOT NULL AND r.bsf = 0 AND r.psf > 0.80 THEN 17
             WHEN r.lcz_class = 17 AND w.gx IS NULL THEN 14
-            WHEN r.lcz_class IN (9,10) AND r.bsf < 0.10 AND r.psf > 0.50 THEN 12
             ELSE r.lcz_class
         END AS lcz_class,
         CASE
             WHEN w.gx IS NOT NULL AND r.bsf = 0 AND r.psf > 0.80 THEN ''Water''
             WHEN r.lcz_class = 17 AND w.gx IS NULL THEN ''Low plants''
-            WHEN r.lcz_class IN (9,10) AND r.bsf < 0.10 AND r.psf > 0.50 THEN ''Scattered trees''
             ELSE r.lcz_name
         END AS lcz_name,
             r.weighted_dist_sq AS distance_sq
