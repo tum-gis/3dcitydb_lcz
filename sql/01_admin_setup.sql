@@ -723,7 +723,7 @@ INSERT INTO lcz.lcz_landuse_impervious (class_code, usage_code, bez_text, imperv
 -- lcz_phase_state : one row per phase; stores the fingerprint (md5 of the sorted
 --                   name=value pairs of the parameters the phase reads) and the
 --                   finish time. result_tables are emptied when the phase is reset.
--- lcz_phase_params: which parameters each phase reads (taken from the procedure code).
+-- lcz_phase_params: which parameters each phase reads.
 -- lcz_input_state : object counts recorded at the first run, used to detect new input data.
 -- Phase 9 has no row: it has no checkpoint and runs on every call of lcz.run_all(). Its industry_* parameters are listed under phase 7.
 
