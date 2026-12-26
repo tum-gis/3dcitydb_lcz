@@ -11,14 +11,17 @@ This project provides a Docker-based workflow for importing CityGML data into 3D
 - [Pipeline](#pipeline)
 - [Common commands](#common-commands)
 - [Running parts of the pipeline manually](#running-parts-of-the-pipeline-manually)
+- [Re-running and changing parameters](#re-running-and-changing-parameters)
 - [SQL setup](#sql-setup)
 - [Calculation parameters](#calculation-parameters)
+- [Classification rules](#classification-rules)
 - [Database access](#database-access)
 - [Output](#output)
 - [Detailed result data](#detailed-result-data)
 - [Troubleshooting](#troubleshooting)
 - [Resetting the installation](#resetting-the-installation)
 - [Contributors](#contributors)
+- [Citation](#citation)
 
 ## Requirements
 
@@ -27,7 +30,8 @@ This project provides a Docker-based workflow for importing CityGML data into 3D
 - CityGML input data with the following requirements:
    - projected coordinate reference system (CRS) like EPSG:25832
    - LOD2 buildings from Open Data Bayern [^3]
-   - landuse and trees (optional) as produced by the FME workspace that you find in the resources folder from ALKIS TN [^4], Einzelbäume [^5] (optional) and DGM1 [^6].
+   - landuse and trees as produced by the FME workspace that you find in the resources folder from ALKIS TN [^4], Einzelbäume [^5] and DGM1 [^6]. Trees are required: the input check stops with an error if the database contains no trees.
+   - one 3DCityDB schema per database. The scripts detect the schema automatically, so a database with two 3DCityDB schemas is not supported.
    
 
 Windows PowerShell examples assume this repository is the current directory:
@@ -118,6 +122,8 @@ SET param_value = 'true'
 WHERE param_name = 'include_terrain_in_svf';
 ```
 
+After a change, the next `CALL lcz.run_all();` recomputes the phases that read the changed parameter and all later phases. See [Re-running and changing parameters](#re-running-and-changing-parameters).
+
 The table below lists the available calculation parameters and their setup defaults. Distances are in metres, areas in square metres, and ratios are fractions between 0 and 1 unless noted otherwise.
 
 | Parameter | Default | Purpose |
@@ -131,18 +137,24 @@ The table below lists the available calculation parameters and their setup defau
 | `svf_directions` | `8` | Number of directions sampled for SVF. |
 | `svf_observer_height` | `2.0` | SVF observer height above ground in meters. |
 | `svf_ray_step` | `2` | Distance between samples along each SVF ray in meters. |
-| `include_trees_in_svf` | `true` | Specifiy whether trees are included as SVF obstacles. |
+| `include_trees_in_svf` | `true` | Specify whether trees are included as SVF obstacles. Forests are detected from the same trees, so with `false` the forest-cover correction (LCZ 11) is also switched off. |
 | `tree_crown_ratio` | `0.35` | Factor used to estimate tree-crown radius from tree height. |
 | `svf_edge_buffer` | `60` | Search margin around the calculation area for SVF obstacles in meters. |
 | `include_terrain_in_svf` | `false` | Specifies whether terrain is included as an SVF obstacle. |
 | `terrain_grid_spacing` | `20` | Spacing of sampled terrain points when terrain is enabled in meters. |
-| `ar_cell_area` | `10000` | Reference cell area used in the area-ratio calculation in meters sqared. |
+| `ar_cell_area` | `10000` | Reference cell area used in the aspect ratio calculation in square meters. |
 | `forest_cover_threshold` | `0.80` | Tree-cover fraction threshold for the forest-cover correction. |
+| `forest_psf_min` | `0.80` | Minimum pervious surface fraction (PSF) of a cell for the forest-cover correction. |
+| `water_min_area` | `3000` | Minimum water area in a classification cell in square meters for the water mask. |
+| `industry_psf_min` | `0.50` | Minimum PSF of a heavy-industry cell (LCZ 10) to be reclassified in the residential correction. |
+| `industry_bsf_max` | `0.30` | Maximum BSF of a heavy-industry cell (LCZ 10) to be reclassified in the residential correction. |
+| `industry_split_bsf` | `0.20` | Reclassified cells below this BSF become LCZ 9, cells at or above it become LCZ 6. |
+| `industry_footprint_max` | `200` | Average building footprint in square meters below which a heavy-industry cell is reclassified. |
 | `svf_weight` | `3.0` | Weight of SVF in the LCZ classification distance. |
 | `bsf_weight` | `8.0` | Weight of building surface fraction (BSF). |
 | `isf_weight` | `2.0` | Weight of impervious surface fraction (ISF). |
 | `psf_weight` | `2.0` | Weight of pervious surface fraction (PSF). |
-| `height_weight` | `6.0` | Weight of building height. |
+| `height_weight` | `6.0` | Weight of height (buildings and trees). |
 | `ar_weight` | `4.0` | Weight of aspect ratio (AR). |
 | `svf_norm_min` / `svf_norm_max` | `0.2` / `1.0` | Lower and upper SVF values used for normalization. |
 | `bsf_norm_min` / `bsf_norm_max` | `0.0` / `0.9` | Lower and upper BSF values used for normalization. |
@@ -259,12 +271,17 @@ Stop containers without deleting database data:
 docker compose down
 ```
 
-Restart only the LCZ pipeline after adding or replacing input data:
+Restart only the LCZ pipeline after adding or replacing input data. The stored LCZ results no longer match the new data, so `CALL lcz.run_all();` stops with an "Input data changed" error. Run the calculation with `force = true` instead, which empties all results and recomputes from scratch:
 
 ```powershell
 docker compose rm -f lcz-import lcz-run lcz-export
-docker compose up -d
+docker compose up -d lcz-import
+docker compose ps -a lcz-import
+docker compose run --rm --no-deps lcz-run psql -v ON_ERROR_STOP=1 -c "CALL lcz.run_all(true);" -c "CALL lcz.citydb_export_groups();" -c "CALL lcz.citydb_enrich_city_objects();"
+docker compose up -d --no-deps lcz-export
 ```
+
+Start the calculation only after `docker compose ps -a lcz-import` shows that `lcz-import` has exited with code 0.
 
 ## Running parts of the pipeline manually
 
@@ -307,6 +324,62 @@ docker compose --profile tools run --rm citydb-tool export citygml -o /data/manu
 ```
 
 The `citydb-tool` service mounts [`data`](./data) at `/data`.
+
+## Re-running and changing parameters
+
+`CALL lcz.run_all();` can be called again at any time. It re-uses the results of every phase whose parameters have not changed and recomputes the rest.
+
+**How it works.** When a phase finishes, it stores a fingerprint in `lcz.lcz_phase_state`. The fingerprint is the MD5 hash of the sorted name/value pairs of the parameters that this phase reads (listed in `lcz.lcz_phase_params`), plus the content of the lookup tables that the phase reads. On the next run, a phase is skipped only if its stored fingerprint equals the fingerprint of the current values and its result is complete. Otherwise, the phase and all later phases are emptied and recomputed.
+
+| Phase | Parameters and lookup tables that trigger a recomputation |
+|---|---|
+| 0 Grid | `boundary_buffer`, `grid_resolution`, `srid` |
+| 1 BSF | `grid_resolution`, `srid` |
+| 2 ISF | `grid_resolution`, `landuse_default_imperv`, `srid`, `tree_pit_radius`, table `lcz.lcz_landuse_impervious` |
+| 3 PSF | `srid` |
+| 4 Height | `grid_resolution`, `srid` |
+| 5 SVF | `include_terrain_in_svf`, `include_trees_in_svf`, `srid`, `svf_directions`, `svf_edge_buffer`, `svf_observer_height`, `svf_radius`, `svf_ray_step`, `terrain_grid_spacing`, `tree_crown_ratio`, table `lcz.lcz_svf_ray_dictionary` |
+| 6 Aspect ratio | `ar_cell_area`, `class_grid_resolution`, `srid` |
+| 7 Classification | `ar_cell_area`, `class_grid_resolution`, `srid`, `tree_crown_ratio`, all `*_weight`, all `*_norm_min` / `*_norm_max`, `forest_cover_threshold`, `forest_psf_min`, `water_min_area`, `industry_psf_min`, `industry_bsf_max`, `industry_split_bsf`, `industry_footprint_max`, table `lcz.lcz_reference` |
+| 8 Forest correction | `class_grid_resolution`, `forest_cover_threshold`, `forest_psf_min` |
+| 10 Dissolve | `class_grid_resolution`, `srid` |
+
+Phase 8 changes `lcz.lcz_map` in place, so `forest_cover_threshold` and `forest_psf_min` also recompute phase 7. Phase 9 (residential correction) has no checkpoint; it runs on every call, and running it again on the same map gives the same result. Its four `industry_*` parameters are listed under phase 7, because a changed value must start from an unmodified map.
+
+Examples:
+
+- Changing `tree_pit_radius` recomputes phases 2 to 10. This includes the SVF (phase 5), which is the slowest phase, because every later phase is recomputed.
+- Changing only a classification weight, for example `svf_weight`, recomputes phases 7 to 10. Phases 0 to 6 are skipped.
+
+Check which phases were skipped or recomputed in the latest run:
+
+```sql
+SELECT step_name, status
+FROM lcz.lcz_run_steps
+WHERE run_id = (SELECT max(run_id) FROM lcz.lcz_run_metadata)
+ORDER BY step_id;
+
+SELECT phase_name, param_fingerprint, finished_at
+FROM lcz.lcz_phase_state
+ORDER BY phase_order;
+```
+
+**New input data.** At the first run, the number of active Building, SolitaryVegetationObject and LandUse features and their highest feature id are stored in `lcz.lcz_input_state`. If these values have changed at a later run, `lcz.run_all()` stops with an "Input data changed" error before any phase runs. The check detects added, removed or re-imported objects. It does not detect edits to the geometry or attributes of existing objects; after such edits, start from scratch as well.
+
+**Start from scratch.** This empties all phase results, records the input data again and recomputes everything:
+
+```sql
+CALL lcz.run_all(true);
+-- or, with the parameter name
+CALL lcz.run_all(force => true);
+```
+
+**Notes.**
+
+- `lcz.run_all()` commits after each phase. Run it as a single statement with autocommit on (the default in psql and pgAdmin), not inside `BEGIN ... COMMIT`.
+- If a run is interrupted, the finished phases are kept. If the parameters are unchanged, the SVF phase continues with the strips that are not finished yet.
+- The first run after installing this version computes all phases once, because no fingerprints are stored yet.
+- `class_grid_resolution` and `srid` are also written into the materialized view `lcz.lcz_classification` (water mask) when [`01_admin_setup.sql`](./sql/01_admin_setup.sql) runs. Changing `class_grid_resolution` later in `lcz.lcz_params` recomputes phases 6 to 10, but the water mask keeps the old value. To change it, edit the default in `01_admin_setup.sql` and rerun the setup.
 
 ## SQL setup
 
@@ -570,6 +643,7 @@ A paper describing the method is in preparation. Until it is published, please c
 
 ## Contributors
 
+- [Dr.-Ing. Andreas Donaubauer](https://github.com/AndreasDonaubauer) - supervision of the research
 - [@samaneh1948ux](https://github.com/samaneh1948ux) - major code contributions
 
 [^1]: <https://3dcitydb.net>
